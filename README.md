@@ -48,6 +48,22 @@ flowchart TD
 
 ---
 
+## Verified Live Output
+
+Verified on **2026-12-04** (`go1.27.4` linux/amd64 — **213/213 tests PASS**, `CGO_ENABLED=0` static CLI build):
+
+```sh
+go test ./...
+CGO_ENABLED=0 go build -o ./codelens ./cmd/codelens
+./codelens --out ./codelens-out --ask "where does the CLI start?" .
+```
+
+<p align="center">
+  <img src="docs/screenshot-real-run.png" alt="Verified live test suite and CodeLens CLI execution output (2026-12-04)" width="900">
+</p>
+
+---
+
 ## Visual Walkthrough & CLI Execution Previews
 
 ### CLI Codebase Architecture Scan (`cmd/codelens`)
