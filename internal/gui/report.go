@@ -8,17 +8,19 @@
 package gui
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"codelens-local/internal/cli"
 	"codelens-local/internal/symbols"
@@ -355,6 +357,105 @@ func (a *App) buildSetupAICard() fyne.CanvasObject {
 	return container.NewCenter(container.NewVBox(content...))
 }
 
+const (
+	recommendedModelURL  = "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf?download=true"
+	modelDownloadTimeout = 10 * time.Minute
+	modelSHA256EnvVar    = "CODELENS_MODEL_SHA256"
+)
+
+// recommendedModelSHA256 holds an optional pinned SHA-256 hex digest for the
+// recommended model; it can also be provided at runtime via CODELENS_MODEL_SHA256.
+var recommendedModelSHA256 = ""
+
+// downloadFileVerified streams rawURL into targetPath+".tmp" (mode 0o600),
+// computes its SHA-256 digest while downloading, verifies expectedSHA256 if
+// non-empty, and atomically renames the file into place. Any non-200 response
+// or I/O/verification failure removes the temporary file before returning.
+func downloadFileVerified(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	targetPath string,
+	expectedSHA256 string,
+	onProgress func(written, total int64),
+) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("build download request: %w", err)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("server returned HTTP %d", resp.StatusCode)
+	}
+
+	tmpPath := targetPath + ".tmp"
+	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("create temp file: %w", err)
+	}
+
+	success := false
+	defer func() {
+		if !success {
+			_ = out.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	total := resp.ContentLength
+	var written int64
+	buf := make([]byte, 32*1024)
+
+	for {
+		nr, er := resp.Body.Read(buf)
+		if nr > 0 {
+			chunk := buf[:nr]
+			nw, ew := out.Write(chunk)
+			if nw > 0 {
+				written += int64(nw)
+				_, _ = hasher.Write(chunk[:nw])
+			}
+			if ew != nil {
+				return "", fmt.Errorf("write failed: %w", ew)
+			}
+			if nr != nw {
+				return "", fmt.Errorf("short write error")
+			}
+			if onProgress != nil {
+				onProgress(written, total)
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				break
+			}
+			return "", fmt.Errorf("read error: %w", er)
+		}
+	}
+
+	if err := out.Close(); err != nil {
+		return "", fmt.Errorf("close temp file: %w", err)
+	}
+
+	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+	if want := strings.ToLower(strings.TrimSpace(expectedSHA256)); want != "" && actualSHA256 != want {
+		return "", fmt.Errorf("SHA-256 checksum mismatch: got %s, expected %s", actualSHA256, want)
+	}
+
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return "", fmt.Errorf("finalize downloaded file: %w", err)
+	}
+	success = true
+	return actualSHA256, nil
+}
+
 func (a *App) downloadRecommendedModel(progress *widget.ProgressBar, status *widget.Label, onDone func()) {
 	go func() {
 		home, err := os.UserHomeDir()
@@ -370,54 +471,16 @@ func (a *App) downloadRecommendedModel(progress *widget.ProgressBar, status *wid
 		}
 
 		targetPath := filepath.Join(targetDir, "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf")
-		out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			fyne.Do(func() { status.SetText("Failed to create file: " + err.Error()) })
-			return
-		}
-		defer out.Close()
-
-		url := "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf?download=true"
-		resp, err := http.Get(url)
-		if err != nil {
-			fyne.Do(func() { status.SetText("Download failed: " + err.Error()) })
-			return
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			fyne.Do(func() { status.SetText(fmt.Sprintf("Server returned status %d", resp.StatusCode)) })
-			return
+		expectedSHA := strings.TrimSpace(os.Getenv(modelSHA256EnvVar))
+		if expectedSHA == "" {
+			expectedSHA = recommendedModelSHA256
 		}
 
-		total := resp.ContentLength
-		var written int64
+		client := &http.Client{Timeout: modelDownloadTimeout}
+		ctx, cancel := context.WithTimeout(context.Background(), modelDownloadTimeout)
+		defer cancel()
 
-		buf := make([]byte, 32*1024)
-		for {
-			nr, er := resp.Body.Read(buf)
-			if nr > 0 {
-				nw, ew := out.Write(buf[0:nr])
-				if nw > 0 {
-					written += int64(nw)
-				}
-				if ew != nil {
-					fyne.Do(func() { status.SetText("Write failed: " + ew.Error()) })
-					return
-				}
-				if nr != nw {
-					fyne.Do(func() { status.SetText("Short write error") })
-					return
-				}
-			}
-			if er != nil {
-				if er == io.EOF {
-					break
-				}
-				fyne.Do(func() { status.SetText("Read error: " + er.Error()) })
-				return
-			}
-
+		actualSHA, err := downloadFileVerified(ctx, client, recommendedModelURL, targetPath, expectedSHA, func(written, total int64) {
 			if total > 0 {
 				val := float64(written) / float64(total)
 				fyne.Do(func() {
@@ -425,11 +488,19 @@ func (a *App) downloadRecommendedModel(progress *widget.ProgressBar, status *wid
 					status.SetText(fmt.Sprintf("Downloading... %.1f%% (%s / %s)", val*100, formatBytes(written), formatBytes(total)))
 				})
 			}
+		})
+		if err != nil {
+			fyne.Do(func() { status.SetText("Download failed: " + err.Error()) })
+			return
 		}
 
 		fyne.Do(func() {
 			progress.SetValue(1.0)
-			status.SetText("Download complete! Model saved.")
+			if expectedSHA != "" {
+				status.SetText(fmt.Sprintf("Download complete! Model verified (SHA-256: %s…).", actualSHA[:12]))
+			} else {
+				status.SetText(fmt.Sprintf("Download complete! Model saved (SHA-256: %s…).", actualSHA[:12]))
+			}
 			onDone()
 		})
 	}()
@@ -446,32 +517,10 @@ func (a *App) ensureLlamaCli(status *widget.Label, onDone func()) {
 		return
 	}
 
-	go func() {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			fyne.Do(func() { status.SetText("Failed to locate home dir: " + err.Error()) })
-			return
-		}
-		scriptPath := "scripts/download_llama.sh"
-		if _, err := os.Stat(scriptPath); err == nil {
-			fyne.Do(func() { status.SetText("Downloading llama-cli binary...") })
-			cmd := exec.Command("bash", scriptPath)
-			if err := cmd.Run(); err != nil {
-				fyne.Do(func() { status.SetText("Failed to run download_llama.sh: " + err.Error()) })
-				return
-			}
-			a.settings.LLMBinary = filepath.Join(home, ".codelens", "bin", "llama-cli")
-			if runtime.GOOS == "windows" {
-				a.settings.LLMBinary += ".exe"
-			}
-			fyne.Do(onDone)
-			return
-		}
-
-		fyne.Do(func() {
-			status.SetText("llama-cli binary not found. Please install llama-cli or set its path in Settings.")
-		})
-	}()
+	// Fail closed: never auto-execute shell scripts relative to the process CWD.
+	fyne.Do(func() {
+		status.SetText("llama-cli binary not found. Install llama-cli from an official llama.cpp release (or run scripts/download_llama.sh explicitly from the repository root), then set its path in Settings.")
+	})
 }
 
 func formatBytes(bytes int64) string {

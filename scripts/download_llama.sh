@@ -3,7 +3,7 @@
 # Program: download_llama.sh
 # Programmer: Ethan-da-Tech-Wizard
 # Last Modified: November 18, 2026
-# Purpose: Automates platform detection (macOS Apple Silicon/Intel, Linux, Windows), downloads pre-compiled llama.cpp binaries, verifies archive integrity, and installs them into the local toolchain.
+# Purpose: Automates platform detection (macOS Apple Silicon/Intel, Linux, Windows), downloads pre-compiled llama.cpp binaries, optionally verifies SHA-256 checksums via LLAMA_SHA256, and installs them into the local toolchain.
 # ==============================================================================
 
 # download_llama.sh — Download and install a pre-built llama-cli binary for CodeLens Local.
@@ -16,6 +16,9 @@
 #
 # Pin a specific llama.cpp release (default: query GitHub API for latest):
 #   LLAMA_VERSION=b4500 bash scripts/download_llama.sh
+#
+# Enforce SHA-256 verification on the downloaded archive (recommended):
+#   LLAMA_SHA256=<expected-64-hex-sha256> LLAMA_VERSION=b5000 bash scripts/download_llama.sh
 
 set -euo pipefail
 
@@ -163,6 +166,7 @@ mkdir -p "${EXTRACT_DIR}"
 echo "==> Downloading..."
 if [[ "${DL_TOOL}" == "curl" ]]; then
     curl \
+        --fail \
         --location \
         --retry 3 \
         --retry-delay 5 \
@@ -177,6 +181,46 @@ else
         --show-progress \
         --output-document="${ZIP_FILE}" \
         "${DOWNLOAD_URL}"
+fi
+
+# ---------------------------------------------------------------------------
+# Verify archive checksum (when LLAMA_SHA256 is provided)
+# ---------------------------------------------------------------------------
+
+compute_sha256() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${file}" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${file}" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+ACTUAL_SHA256="$(compute_sha256 "${ZIP_FILE}" || true)"
+
+if [[ -n "${LLAMA_SHA256:-}" ]]; then
+    if [[ -z "${ACTUAL_SHA256}" ]]; then
+        echo "Error: LLAMA_SHA256 was set, but neither 'sha256sum' nor 'shasum' is available." >&2
+        exit 1
+    fi
+    EXPECTED_SHA256="$(printf '%s' "${LLAMA_SHA256}" | tr '[:upper:]' '[:lower:]')"
+    NORMALIZED_ACTUAL="$(printf '%s' "${ACTUAL_SHA256}" | tr '[:upper:]' '[:lower:]')"
+    if [[ "${NORMALIZED_ACTUAL}" != "${EXPECTED_SHA256}" ]]; then
+        echo "Error: SHA-256 checksum mismatch for ${ZIP_FILE}!" >&2
+        echo "  Expected : ${EXPECTED_SHA256}" >&2
+        echo "  Actual   : ${NORMALIZED_ACTUAL}" >&2
+        exit 1
+    fi
+    echo "  SHA-256 verified: ${NORMALIZED_ACTUAL}"
+else
+    echo "" >&2
+    echo "Warning: LLAMA_SHA256 is not set; skipping archive checksum verification." >&2
+    if [[ -n "${ACTUAL_SHA256}" ]]; then
+        echo "  Downloaded SHA-256: ${ACTUAL_SHA256}" >&2
+    fi
+    echo "  For verified installs, set LLAMA_SHA256=<expected-sha256> and re-run." >&2
 fi
 
 # ---------------------------------------------------------------------------

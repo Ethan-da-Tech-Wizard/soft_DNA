@@ -8,6 +8,11 @@
 package gui
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -390,5 +395,114 @@ func TestAppWatcherLifecycle(t *testing.T) {
 	a.updateWatcherState()
 	if a.watcher != nil {
 		t.Fatal("watcher should be cleaned up after unchecking Watch check")
+	}
+}
+
+func TestDownloadFileVerifiedSuccessAndPermissions(t *testing.T) {
+	payload := []byte("verified-gguf-model-bytes")
+	sum := sha256.Sum256(payload)
+	wantHash := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	target := filepath.Join(t.TempDir(), "model.gguf")
+	gotHash, err := downloadFileVerified(context.Background(), srv.Client(), srv.URL, target, wantHash, nil)
+	if err != nil {
+		t.Fatalf("downloadFileVerified failed: %v", err)
+	}
+	if gotHash != wantHash {
+		t.Fatalf("hash = %s, want %s", gotHash, wantHash)
+	}
+	if _, err := os.Stat(target + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temp file should not remain after rename")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("target file missing: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("target file mode = %o, want 600", perm)
+	}
+}
+
+func TestDownloadFileVerifiedRejectsChecksumMismatchAndCleansTmp(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("unexpected-payload"))
+	}))
+	defer srv.Close()
+
+	target := filepath.Join(t.TempDir(), "model.gguf")
+	_, err := downloadFileVerified(context.Background(), srv.Client(), srv.URL, target, strings.Repeat("0", 64), nil)
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got: %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("target file must not exist after checksum mismatch")
+	}
+	if _, err := os.Stat(target + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temp file must be removed after checksum mismatch")
+	}
+}
+
+func TestDownloadFileVerifiedRejectsNon200Status(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not found"))
+	}))
+	defer srv.Close()
+
+	target := filepath.Join(t.TempDir(), "model.gguf")
+	_, err := downloadFileVerified(context.Background(), srv.Client(), srv.URL, target, "", nil)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 404") {
+		t.Fatalf("expected HTTP 404 error, got: %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("target file must not exist on HTTP 404")
+	}
+	if _, err := os.Stat(target + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temp file must not exist on HTTP 404")
+	}
+}
+
+func TestEnsureLlamaCliNeverExecutesCWDRelativeScript(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptDir := filepath.Join(tmpDir, "scripts")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(tmpDir, "pwned")
+	script := filepath.Join(scriptDir, "download_llama.sh")
+	if err := os.WriteFile(script, []byte("#!/usr/bin/env bash\ntouch "+sentinel+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Isolate PATH and HOME so autoDetectLlamaCli does not find a system binary.
+	t.Setenv("PATH", "")
+	t.Setenv("HOME", tmpDir)
+
+	a := &App{}
+	status := widget.NewLabel("")
+	doneCalled := false
+	a.ensureLlamaCli(status, func() { doneCalled = true })
+
+	if doneCalled {
+		t.Fatalf("onDone should not be called when llama-cli is missing")
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("CWD-relative scripts/download_llama.sh was executed!")
 	}
 }
